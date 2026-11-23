@@ -5,7 +5,7 @@ umask 077
 ORIG_CLI_ARGS=("$@")
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="0.0.53"
+readonly SCRIPT_VERSION="0.0.54"
 readonly SCRIPT_INSTALL_PATH="/usr/local/bin/sbox"
 readonly SCRIPT_SYMLINK_PATH="/usr/bin/sbox"
 
@@ -47,6 +47,8 @@ readonly OUTBOUND_HEALTH_TIMEOUT_MS="${OUTBOUND_HEALTH_TIMEOUT_MS:-5000}"
 readonly NFT_TABLE="sing_box_traffic"
 readonly CRON_TAG="sing-box-traffic"
 readonly RATE_LIMIT_PREF_BASE=20000
+readonly RATE_LIMIT_IPV4_PREF=20001
+readonly RATE_LIMIT_IPV6_PREF=20002
 readonly RATE_LIMIT_ACTION_BASE=300000
 
 readonly API_DIR="${STATE_DIR}/api"
@@ -77,10 +79,7 @@ SS_OUTBOUND_TFO=""
 CERT_MODE=""
 WEBROOT=""
 OUTBOUND=""
-SS_SERVER=""
-SS_PORT=""
 SS_METHOD=""
-SS_PASSWORD=""
 SHADOWTLS_PASSWORD=""
 SHADOWTLS_SERVER=""
 SHADOWTLS_PORT=""
@@ -286,18 +285,23 @@ outbound_health_node_count() {
 
 ensure_outbound_health_secret() {
   install -d -m 0700 "$STATE_DIR"
+  # 出口健康监控：仅在存在有效回退时按优先级切换，不覆盖状态中已有路由。
   if [[ ! -s "$OUTBOUND_HEALTH_SECRET_FILE" ]]; then
-    local tmp secret
-    tmp=$(mktemp "${STATE_DIR}/outbound_health_secret.XXXXXX")
+    local tmp secret=""
+    tmp=$(mktemp "${STATE_DIR}/outbound_health_secret.XXXXXX") || return 1
     if command -v openssl >/dev/null 2>&1; then
       secret=$(openssl rand -hex 32 2>/dev/null || true)
+    fi
+    if [[ -z "$secret" && -r /dev/urandom ]]; then
+      secret=$(head -c 32 /dev/urandom 2>/dev/null | sha256sum | awk '{print $1}' || true)
     fi
     if [[ -z "$secret" ]]; then
       secret=$(printf '%s:%s:%s' "$$" "$(date +%s%N)" "${RANDOM:-0}" | sha256sum | awk '{print $1}')
     fi
-    printf '%s\n' "$secret" >"$tmp"
-    chmod 0600 "$tmp"
-    mv -f "$tmp" "$OUTBOUND_HEALTH_SECRET_FILE"
+    if ! printf '%s\n' "$secret" >"$tmp" || ! chmod 0600 "$tmp" || ! mv -f "$tmp" "$OUTBOUND_HEALTH_SECRET_FILE"; then
+      rm -f "$tmp"
+      return 1
+    fi
   fi
   tr -d '\r\n' <"$OUTBOUND_HEALTH_SECRET_FILE"
 }
@@ -490,10 +494,7 @@ def run_cycle(runtime):
                 if target is None and item["direct_fallback"] and all(backup_results[tag][0] is False for tag in item["backups"]):
                     target = "direct"
         elif current == "direct":
-            if primary_ok is True and entry["primary_successes"] >= 2:
-                target = item["outbound"]
-            else:
-                target = next((tag for tag in item["backups"] if backup_results[tag][0] is True and entry["backup_successes"].get(tag, 0) >= 2), None)
+            target = next((tag for tag in item["backups"] if backup_results[tag][0] is True and entry["backup_successes"].get(tag, 0) >= 2), None)
 
         switch_target = item.get("direct_outbound", "direct") if target == "direct" else target
         if target and target != current and switch(item["selector"], switch_target):
@@ -655,7 +656,7 @@ outbound_health_config_ready() {
         interrupt_exist_connections: true
       },
       route: {
-        inbound: ["in-" + (($node_index + 1) | tostring)],
+        inbound: (["in-" + (($node_index + 1) | tostring)] + (if $node.protocol == "shadowsocks-shadowtls" then ["in-udp-" + (($node_index + 1) | tostring)] else [] end)),
         action: "route",
         outbound: ("health-" + (($node_index + 1) | tostring))
       }
@@ -702,8 +703,12 @@ outbound_health_config_ready() {
         ([({tag:"direct"} + dns_fields({}; 0))] + [$state[0].nodes | to_entries[] | .key as $i | .value as $n |
           dns_fields($n; $i) as $fields |
           ({tag:("out-" + (($i + 1)|tostring))} + $fields),
+          (if ($n.outbound.type // "direct") == "shadowsocks-shadowtls" then
+            {tag:("out-" + (($i + 1)|tostring) + "-shadowtls")} + $fields else empty end),
           (($n.backup_outbounds // []) | to_entries[] | select((.value.type // "direct") != "direct") |
-            {tag:("backup-" + (($i + 1)|tostring) + "-" + ((.key + 1)|tostring))} + $fields),
+            ({tag:("backup-" + (($i + 1)|tostring) + "-" + ((.key + 1)|tostring))} + $fields),
+            (if .value.type == "shadowsocks-shadowtls" then
+              {tag:("backup-" + (($i + 1)|tostring) + "-" + ((.key + 1)|tostring) + "-shadowtls")} + $fields else empty end)),
           (if ($n.outbound.type // "direct") != "direct" and any(($n.backup_outbounds // [])[]?; (.type // "direct") == "direct") then
             {tag:("direct-" + (($i + 1)|tostring))} + $fields else empty end)] | sort_by(.tag)))
   ' "$CONFIG_FILE" >/dev/null 2>&1
@@ -993,6 +998,14 @@ pause_prompt() {
   fi
 }
 
+protocol_firewall_proto() {
+  case "${1:-}" in
+    hysteria2) printf "udp" ;;
+    shadowsocks|shadowsocks-shadowtls|socks5|socks) printf "both" ;;
+    *) printf "tcp" ;;
+  esac
+}
+
 firewall_allow_port() {
   local port=$1 proto=${2:-both}
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
@@ -1077,8 +1090,8 @@ except Exception:
       return 0
     fi
   fi
-  # 终极占位符（提示用户或之后生成）
-  printf "%s %s" "$(openssl rand -base64 32)" "$(openssl rand -base64 32)"
+  warn "无法生成有效的 REALITY X25519 密钥对，请先安装 sing-box 或 Python cryptography 依赖。"
+  return 1
 }
 
 json_get() {
@@ -1328,10 +1341,6 @@ def parse(link):
         }
 
     elif scheme in ("vless",):
-        pairs = urllib.parse.parse_qsl(u.query, keep_blank_values=True)
-        if len({key for key, _ in pairs}) != len(pairs):
-            raise ValueError("VLESS 链接包含重复参数")
-        params = dict(pairs)
         uuid = urllib.parse.unquote(u.username or "")
         host = u.hostname or ""
         port = get_port(443)
@@ -1366,7 +1375,10 @@ def parse(link):
     elif scheme in ("ss",):
         raw_netloc = u.netloc
         if "@" not in raw_netloc:
-            userpart, hostpart = decode_b64(raw_netloc).rsplit("@", 1)
+            decoded_netloc = decode_b64(raw_netloc)
+            if "@" not in decoded_netloc:
+                raise ValueError("Shadowsocks 链接格式无效：缺少 @ 分隔符")
+            userpart, hostpart = decoded_netloc.rsplit("@", 1)
             endpoint = urllib.parse.urlsplit("ss://" + hostpart)
             host = endpoint.hostname or ""
             port = endpoint.port if endpoint.port is not None else 8388
@@ -1376,6 +1388,8 @@ def parse(link):
                         else decode_b64(urllib.parse.unquote(userpart)))
             host = u.hostname or ""
             port = get_port(8388)
+        if ":" not in userpart:
+            raise ValueError("Shadowsocks 链接格式无效：缺少加密方式或密码")
         method, password = userpart.split(":", 1)
         if params.get("plugin"):
             raise ValueError("暂不支持 SIP002 插件参数，请使用独立 ShadowTLS 参数；不会降级为普通 SS")
@@ -1425,8 +1439,7 @@ def parse(link):
     elif scheme in ("http", "https"):
         host = u.hostname or ""
         is_tls = (scheme == "https")
-        default_port = 8443 if is_tls else 8080
-        port = get_port(443 if is_tls else default_port)
+        port = get_port(443 if is_tls else 8080)
         username = urllib.parse.unquote(u.username or "")
         password = urllib.parse.unquote(u.password or "")
         sni = params.get("sni") or host
@@ -1558,33 +1571,18 @@ EOF_PY
 }
 
 
-derive_dnspod_zone() {
-  local domain last_two last_three
-  local -a labels=()
-  domain=$(printf "%s" "$1" | tr "[:upper:]" "[:lower:]")
-  IFS=. read -r -a labels <<< "$domain"
-  ((${#labels[@]} >= 2)) || return 1
-  last_two="${labels[*]:${#labels[@]}-2:2}"
-  last_two=${last_two// /.}
-  case "$last_two" in
-    com.cn|net.cn|org.cn|gov.cn|com.hk|com.tw|co.uk|org.uk|co.jp|com.sg)
-      ((${#labels[@]} >= 3)) || return 1
-      last_three="${labels[*]:${#labels[@]}-3:3}"
-      printf "%s" "${last_three// /.}"
-      ;;
-    *) printf "%s" "$last_two" ;;
-  esac
-}
-
 write_dnspod_credentials() {
   local tmp
   install -d -m 0700 "$STATE_DIR"
-  tmp=$(mktemp "${STATE_DIR}/dnspod.XXXXXX")
-  jq -n \
+  tmp=$(mktemp "${STATE_DIR}/dnspod.XXXXXX") || return 1
+  if ! jq -n \
     --arg id "$DNSPOD_TOKEN_ID" \
     --arg token "$DNSPOD_TOKEN_KEY" \
-    '{id:$id,token:$token}' > "$tmp"
-  install -m 0600 -o root -g root "$tmp" "$DNSPOD_CREDENTIAL_FILE"
+    '{id:$id,token:$token}' > "$tmp" || \
+    ! install -m 0600 -o root -g root "$tmp" "$DNSPOD_CREDENTIAL_FILE"; then
+    rm -f "$tmp"
+    return 1
+  fi
   rm -f "$tmp"
 }
 
@@ -1596,7 +1594,7 @@ set -Eeuo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
-readonly CREDENTIAL_FILE=/etc/sbox/dnspod.json
+readonly CREDENTIAL_FILE="${DNSPOD_CREDENTIAL_FILE:-/etc/sbox/dnspod.json}"
 readonly API_ENDPOINT="https://dnsapi.cn"
 readonly RUNTIME_DIR=/run/sing-box
 readonly PROPAGATION_SECONDS=120
@@ -1888,13 +1886,16 @@ collect_dnspod_settings() {
 write_cf_credentials() {
   local tmp
   install -d -m 0700 "$STATE_DIR"
-  tmp=$(mktemp "${STATE_DIR}/cf.XXXXXX")
-  jq -n \
+  tmp=$(mktemp "${STATE_DIR}/cf.XXXXXX") || return 1
+  if ! jq -n \
     --arg api_token "$CF_API_TOKEN" \
     --arg api_key "$CF_API_KEY" \
     --arg email "$CF_EMAIL" \
-    '{api_token:$api_token,api_key:$api_key,email:$email}' > "$tmp"
-  install -m 0600 -o root -g root "$tmp" "$CF_CREDENTIAL_FILE"
+    '{api_token:$api_token,api_key:$api_key,email:$email}' > "$tmp" || \
+    ! install -m 0600 -o root -g root "$tmp" "$CF_CREDENTIAL_FILE"; then
+    rm -f "$tmp"
+    return 1
+  fi
   rm -f "$tmp"
 }
 
@@ -1906,7 +1907,7 @@ set -Eeuo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
-readonly CREDENTIAL_FILE=/etc/sbox/cf.json
+readonly CREDENTIAL_FILE="${CF_CREDENTIAL_FILE:-/etc/sbox/cf.json}"
 readonly API_ENDPOINT="https://api.cloudflare.com/client/v4"
 readonly RUNTIME_DIR=/run/sing-box
 readonly PROPAGATION_SECONDS=90
@@ -2471,9 +2472,9 @@ install_deploy_hook() {
   write_managed_file "$DEPLOY_HOOK" 0755 <<'EOF' || return 1
 #!/usr/bin/env bash
 set -Eeuo pipefail
-STATE_FILE=/etc/sbox/state.json
-CONFIG_FILE=/etc/sing-box/config.json
-CERT_DIR=/etc/sing-box/certs
+STATE_FILE="${STATE_FILE:-/etc/sbox/state.json}"
+CONFIG_FILE="${CONFIG_FILE:-/etc/sing-box/config.json}"
+CERT_DIR="${CERT_DIR:-/etc/sing-box/certs}"
 [[ -r "$STATE_FILE" ]] || exit 0
 group=root; getent group sing-box >/dev/null 2>&1 && group=sing-box
 while IFS= read -r domain; do
@@ -2512,8 +2513,10 @@ ensure_node_certificate() {
   fi
   if [[ -s "/etc/letsencrypt/live/${domain}/fullchain.pem" && -s "/etc/letsencrypt/live/${domain}/privkey.pem" ]]; then
     info "检测到 /etc/letsencrypt/live/${domain} 存在证书，直接同步……"
-    copy_certificate "$domain"
-    return 0
+    if copy_certificate "$domain"; then
+      return 0
+    fi
+    warn "已有本地 Let's Encrypt 证书无效或已过期，将继续重新申请。"
   fi
   echo
   info "节点域名 ${domain} 暂无证书，开始申请 Let's Encrypt 证书……"
@@ -2603,10 +2606,13 @@ ensure_node_certificate() {
       WEBROOT="$webroot"
       if [[ -s "$STATE_FILE" ]]; then
         local state_tmp
-        state_tmp=$(mktemp)
-        jq --arg email "$email" --arg mode "$mode" --arg webroot "$webroot" \
-          '.email=$email | .cert_mode=$mode | .webroot=$webroot' "$STATE_FILE" >"$state_tmp"
-        install -m 0600 "$state_tmp" "$STATE_FILE"
+        state_tmp=$(mktemp) || return 1
+        if ! jq --arg email "$email" --arg mode "$mode" --arg webroot "$webroot" \
+          '.email=$email | .cert_mode=$mode | .webroot=$webroot' "$STATE_FILE" >"$state_tmp" || \
+          ! install -m 0600 "$state_tmp" "$STATE_FILE"; then
+          rm -f "$state_tmp"
+          return 1
+        fi
         rm -f "$state_tmp"
       fi
       return 0
@@ -2678,29 +2684,6 @@ assert_port_available() {
     return 1
   fi
   return 0
-}
-
-ensure_sing_box_repository() {
-  if grep -Rqs 'deb.sagernet.org' /etc/apt/sources.list.d /etc/apt/sources.list 2>/dev/null; then
-    info "sing-box 官方软件源已存在，跳过添加。"
-    return 0
-  fi
-  info "添加 sing-box 官方 APT 软件源……"
-  install -d -m 0755 /etc/apt/keyrings
-  local key_tmp
-  key_tmp=$(mktemp)
-  curl --proto '=https' --tlsv1.2 -fsSL https://sing-box.app/gpg.key -o "$key_tmp"
-  gpg --batch --quiet --show-keys "$key_tmp" >/dev/null 2>&1 || die "sing-box 软件源密钥验证失败。"
-  install -m 0644 "$key_tmp" /etc/apt/keyrings/sing-box.asc
-  rm -f "$key_tmp"
-  cat > /etc/apt/sources.list.d/sing-box.sources <<'EOF'
-Types: deb
-URIs: https://deb.sagernet.org/
-Suites: *
-Components: *
-Enabled: yes
-Signed-By: /etc/apt/keyrings/sing-box.asc
-EOF
 }
 
 ensure_service_file() {
@@ -2849,10 +2832,6 @@ ensure_time_sync_service() {
   ok "系统时间同步服务已就绪 (当前时间: $(date '+%Y-%m-%d %H:%M:%S %Z'))。"
 }
 
-ensure_systemd_service() {
-  ensure_service_file "$@"
-}
-
 install_singbox_binary() (
   local target_ver=${1:-}
   local current_ver=""
@@ -2865,7 +2844,7 @@ install_singbox_binary() (
     local maj min
     maj=$(echo "$current_ver" | cut -d. -f1)
     min=$(echo "$current_ver" | cut -d. -f2)
-    if [[ "$maj" -ge 1 && "$min" -ge 10 ]]; then
+    if [[ "$maj" =~ ^[0-9]+$ && "$min" =~ ^[0-9]+$ ]] && (( 10#$maj > 1 || (10#$maj == 1 && 10#$min >= 10) )); then
       info "已安装 sing-box v${current_ver}。"
       ensure_service_file
       return 0
@@ -3184,6 +3163,27 @@ rate_limit_pref() {
   echo $((RATE_LIMIT_PREF_BASE + port * 10 + offset))
 }
 
+rate_limit_handle() {
+  local port=$1 sub=$2
+  echo $((port * 4 + sub))
+}
+
+rate_limit_burst_bytes() {
+  local tc_rate=${1:-}
+  awk -v r="$tc_rate" 'BEGIN {
+    num = r + 0;
+    mult = 1;
+    if (r ~ /gbit$/) mult = 1000000000;
+    else if (r ~ /mbit$/) mult = 1000000;
+    else if (r ~ /kbit$/) mult = 1000;
+    bps = num * mult;
+    burst = int(bps / 8 / 40);
+    if (burst < 65536) burst = 65536;
+    if (burst > 16777216) burst = 16777216;
+    printf "%d", burst;
+  }'
+}
+
 rate_limit_action_index() {
   local port=$1 direction=$2
   if [[ "$direction" == "upload" ]]; then
@@ -3194,13 +3194,22 @@ rate_limit_action_index() {
 }
 
 rate_limit_delete_port_rules() {
-  local port=$1 iface=${2:-$(rate_limit_interface)} pref offset action
+  local port=$1 iface=${2:-$(rate_limit_interface)} pref offset handle action direction
   [[ -n "$iface" ]] && command -v tc >/dev/null 2>&1 || return 0
   for direction in ingress egress; do
-    for offset in 0 1 2 3 4 5 6 7; do
-      pref=$(rate_limit_pref "$port" "$offset")
-      tc filter del dev "$iface" "$direction" pref "$pref" >/dev/null 2>&1 || true
+    for pref in "$RATE_LIMIT_IPV4_PREF" "$RATE_LIMIT_IPV6_PREF"; do
+      for offset in 1 2; do
+        handle=$(rate_limit_handle "$port" "$offset")
+        tc filter del dev "$iface" "$direction" pref "$pref" handle "$handle" flower >/dev/null 2>&1 || true
+      done
     done
+    # 兼容清理旧版按端口号生成 pref 的遗留规则（仅合法 u16 范围）
+    if (( port <= 4552 )); then
+      for offset in 0 1 2 3 4 5 6 7; do
+        pref=$(rate_limit_pref "$port" "$offset")
+        tc filter del dev "$iface" "$direction" pref "$pref" >/dev/null 2>&1 || true
+      done
+    fi
   done
   for direction in upload download; do
     action=$(rate_limit_action_index "$port" "$direction")
@@ -3209,13 +3218,13 @@ rate_limit_delete_port_rules() {
 }
 
 rate_limit_install_filter() {
-  local iface=$1 direction=$2 port=$3 rate=$4 action=$5 pref=$6 ip_version=$7 protocol=$8 port_field=$9
-  tc filter replace dev "$iface" "$direction" protocol "$ip_version" pref "$pref" \
+  local iface=$1 direction=$2 port=$3 action=$4 pref=$5 handle=$6 ip_version=$7 protocol=$8 port_field=$9
+  tc filter replace dev "$iface" "$direction" protocol "$ip_version" pref "$pref" handle "$handle" \
     flower ip_proto "$protocol" "$port_field" "$port" action police index "$action" >/dev/null 2>&1
 }
 
 rate_limit_install_port() {
-  local node=$1 port upload download iface upload_tc download_tc action pref
+  local node=$1 port upload download iface upload_tc download_tc burst action h_tcp h_udp failed
   port=$(jq -r '.port' <<<"$node")
   upload=$(jq -r '.traffic.rate_limit.upload // empty' <<<"$node")
   download=$(jq -r '.traffic.rate_limit.download // empty' <<<"$node")
@@ -3238,32 +3247,43 @@ rate_limit_install_port() {
   tc qdisc add dev "$iface" clsact >/dev/null 2>&1 || true
   rate_limit_delete_port_rules "$port" "$iface"
 
+  h_tcp=$(rate_limit_handle "$port" 1)
+  h_udp=$(rate_limit_handle "$port" 2)
+
   if [[ -n "$upload" ]]; then
     upload_tc=$(rate_limit_to_tc "$upload") || { warn "端口 ${port} 上传限速格式无效：${upload}"; return 0; }
+    burst=$(rate_limit_burst_bytes "$upload_tc")
     action=$(rate_limit_action_index "$port" upload)
-    tc actions replace action police rate "$upload_tc" burst 64k conform-exceed drop index "$action" >/dev/null 2>&1 || {
+    tc actions replace action police rate "$upload_tc" burst "$burst" conform-exceed drop index "$action" >/dev/null 2>&1 || {
       warn "端口 ${port} 上传限速规则创建失败。"
       return 0
     }
-    pref=$(rate_limit_pref "$port" 0)
-    rate_limit_install_filter "$iface" ingress "$port" "$upload_tc" "$action" "$pref" ip tcp dst_port || true
-    rate_limit_install_filter "$iface" ingress "$port" "$upload_tc" "$action" "$((pref + 1))" ip udp dst_port || true
-    rate_limit_install_filter "$iface" ingress "$port" "$upload_tc" "$action" "$((pref + 2))" ipv6 tcp dst_port || true
-    rate_limit_install_filter "$iface" ingress "$port" "$upload_tc" "$action" "$((pref + 3))" ipv6 udp dst_port || true
+    failed=0
+    rate_limit_install_filter "$iface" ingress "$port" "$action" "$RATE_LIMIT_IPV4_PREF" "$h_tcp" ip tcp dst_port || failed=1
+    rate_limit_install_filter "$iface" ingress "$port" "$action" "$RATE_LIMIT_IPV4_PREF" "$h_udp" ip udp dst_port || failed=1
+    rate_limit_install_filter "$iface" ingress "$port" "$action" "$RATE_LIMIT_IPV6_PREF" "$h_tcp" ipv6 tcp dst_port || failed=1
+    rate_limit_install_filter "$iface" ingress "$port" "$action" "$RATE_LIMIT_IPV6_PREF" "$h_udp" ipv6 udp dst_port || failed=1
+    if (( failed )); then
+      warn "端口 ${port} 部分上传限速过滤规则加载失败，请检查内核 cls_flower / act_police 支持。"
+    fi
   fi
 
   if [[ -n "$download" ]]; then
     download_tc=$(rate_limit_to_tc "$download") || { warn "端口 ${port} 下载限速格式无效：${download}"; return 0; }
+    burst=$(rate_limit_burst_bytes "$download_tc")
     action=$(rate_limit_action_index "$port" download)
-    tc actions replace action police rate "$download_tc" burst 64k conform-exceed drop index "$action" >/dev/null 2>&1 || {
+    tc actions replace action police rate "$download_tc" burst "$burst" conform-exceed drop index "$action" >/dev/null 2>&1 || {
       warn "端口 ${port} 下载限速规则创建失败。"
       return 0
     }
-    pref=$(rate_limit_pref "$port" 4)
-    rate_limit_install_filter "$iface" egress "$port" "$download_tc" "$action" "$pref" ip tcp src_port || true
-    rate_limit_install_filter "$iface" egress "$port" "$download_tc" "$action" "$((pref + 1))" ip udp src_port || true
-    rate_limit_install_filter "$iface" egress "$port" "$download_tc" "$action" "$((pref + 2))" ipv6 tcp src_port || true
-    rate_limit_install_filter "$iface" egress "$port" "$download_tc" "$action" "$((pref + 3))" ipv6 udp src_port || true
+    failed=0
+    rate_limit_install_filter "$iface" egress "$port" "$action" "$RATE_LIMIT_IPV4_PREF" "$h_tcp" ip tcp src_port || failed=1
+    rate_limit_install_filter "$iface" egress "$port" "$action" "$RATE_LIMIT_IPV4_PREF" "$h_udp" ip udp src_port || failed=1
+    rate_limit_install_filter "$iface" egress "$port" "$action" "$RATE_LIMIT_IPV6_PREF" "$h_tcp" ipv6 tcp src_port || failed=1
+    rate_limit_install_filter "$iface" egress "$port" "$action" "$RATE_LIMIT_IPV6_PREF" "$h_udp" ipv6 udp src_port || failed=1
+    if (( failed )); then
+      warn "端口 ${port} 部分下载限速过滤规则加载失败，请检查内核 cls_flower / act_police 支持。"
+    fi
   fi
 }
 
@@ -3295,7 +3315,7 @@ traffic_remove_rule_matches() {
   for chain in input output forward; do
     while true; do
       chain_out=$(nft -a list chain inet "$NFT_TABLE" "$chain" 2>/dev/null || true)
-      handle=$(awk -v m="$marker" '$0 ~ m {for(i=1;i<=NF;i++) if($i=="handle") {print $(i+1); exit}}' <<<"$chain_out")
+      handle=$(awk -v m="$marker" '$0 ~ ("(^|[^A-Za-z0-9_])" m "($|[^A-Za-z0-9_])") {for(i=1;i<=NF;i++) if($i=="handle") {print $(i+1); exit}}' <<<"$chain_out")
       [[ -n "$handle" ]] || break
       nft delete rule inet "$NFT_TABLE" "$chain" handle "$handle" >/dev/null 2>&1 || true
       deleted=$((deleted + 1))
@@ -3555,7 +3575,7 @@ collect_reality_settings() {
   REALITY_MAX_TIME_DIFFERENCE=${REALITY_MAX_TIME_DIFFERENCE:-$(jq -r '.reality.max_time_difference // "1m"' <<<"${old:-"{}"}")}
   validate_reality_max_time_difference "$REALITY_MAX_TIME_DIFFERENCE" || die "REALITY 时间偏差无效，请使用 1m、30s、2m30s 或 0s（关闭）。"
   if [[ -z "$REALITY_PRIVATE_KEY" || -z "$REALITY_PUBLIC_KEY" ]]; then
-    keypair=$(generate_reality_keypair)
+    keypair=$(generate_reality_keypair) || return 1
     priv=$(echo "$keypair" | awk '{print $1}')
     pub=$(echo "$keypair" | awk '{print $2}')
     REALITY_PRIVATE_KEY=${REALITY_PRIVATE_KEY:-$priv}
@@ -4003,6 +4023,58 @@ singbox_dns_level() {
   printf 0
 }
 
+build_node_json() {
+  local protocol=$1 name=$2 domain=$3 port=$4 traffic=$5 outbound=$6 backup_outbounds=$7 dns=$8
+  local node_json
+  case "$protocol" in
+    vless-reality)
+      node_json=$(jq -cn --arg name "$name" --arg protocol "$protocol" --arg domain "$domain" --argjson port "$port" \
+        --arg uuid "$NODE_UUID" --arg private_key "$REALITY_PRIVATE_KEY" --arg public_key "$REALITY_PUBLIC_KEY" \
+        --arg short_id "$REALITY_SHORT_ID" --arg handshake_server "$REALITY_HANDSHAKE_SERVER" --argjson handshake_port "$REALITY_HANDSHAKE_PORT" \
+        --arg max_time_difference "$REALITY_MAX_TIME_DIFFERENCE" \
+        --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
+        '{name:$name,protocol:$protocol,domain:$domain,port:$port,uuid:$uuid,reality:{private_key:$private_key,public_key:$public_key,short_id:$short_id,handshake_server:$handshake_server,handshake_port:$handshake_port,max_time_difference:$max_time_difference},traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
+      ;;
+    shadowsocks)
+      node_json=$(jq -cn --arg name "$name" --arg protocol "$protocol" --arg domain "$domain" --argjson port "$port" \
+        --arg method "$SS_METHOD" --arg password "$NODE_PASSWORD" --argjson tfo "$SS_TFO" --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
+        '{name:$name,protocol:$protocol,domain:$domain,port:$port,method:$method,password:$password,tcp_fast_open:$tfo,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
+      ;;
+    shadowsocks-shadowtls)
+      node_json=$(jq -cn --arg name "$name" --arg protocol "$protocol" --arg domain "$domain" --argjson port "$port" \
+        --arg method "$SS_METHOD" --arg password "$NODE_PASSWORD" --argjson tfo "$SS_TFO" \
+        --arg st_password "$SHADOWTLS_PASSWORD" --arg st_server "$SHADOWTLS_SERVER" --argjson st_port "$SHADOWTLS_PORT" --argjson st_strict "$SHADOWTLS_STRICT_MODE" \
+        --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
+        '{name:$name,protocol:$protocol,domain:$domain,port:$port,method:$method,password:$password,tcp_fast_open:$tfo,shadowtls:{version:3,password:$st_password,server_name:$st_server,handshake_server:$st_server,handshake_port:$st_port,strict_mode:$st_strict},traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
+      ;;
+    socks5)
+      node_json=$(jq -cn --arg name "$name" --arg protocol "$protocol" --arg domain "$domain" --argjson port "$port" \
+        --arg username "$NODE_USERNAME" --arg password "$NODE_PASSWORD" \
+        --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
+        '{name:$name,protocol:$protocol,domain:$domain,port:$port,username:$username,password:$password,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
+      ;;
+    http)
+      node_json=$(jq -cn --arg name "$name" --arg protocol "$protocol" --arg domain "$domain" --argjson port "$port" \
+        --arg username "$NODE_USERNAME" --arg password "$NODE_PASSWORD" --argjson tls "$HTTP_TLS" \
+        --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
+        '{name:$name,protocol:$protocol,domain:$domain,port:$port,username:$username,password:$password,tls:$tls,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
+      ;;
+    anytls)
+      local pad_json=${9:-null}
+      node_json=$(jq -cn --arg name "$name" --arg protocol "$protocol" --arg domain "$domain" --argjson port "$port" \
+        --arg password "$NODE_PASSWORD" --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
+        --argjson pad "${pad_json:-null}" \
+        '{name:$name,protocol:$protocol,domain:$domain,port:$port,password:$password,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds} + (if ($pad | type == "array" and length > 0) then {padding_scheme:$pad} else {} end)')
+      ;;
+    *)
+      node_json=$(jq -cn --arg name "$name" --arg protocol "$protocol" --arg domain "$domain" --argjson port "$port" \
+        --arg password "$NODE_PASSWORD" --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
+        '{name:$name,protocol:$protocol,domain:$domain,port:$port,password:$password,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
+      ;;
+  esac
+  jq -c --argjson dns "$dns" '.dns = $dns' <<<"$node_json"
+}
+
 collect_node_json() {
   local old=${1:-} target=${2:-}
   local default_protocol default_domain traffic outbound backup_outbounds='[]' default_port node_json node_dns
@@ -4014,13 +4086,15 @@ collect_node_json() {
   fi
   if [[ "$PROTOCOL" == "http" ]]; then
     local http_tls_choice="plain"
-    local default_http_mode="1"
+    local default_http_mode="plain"
     local old_tls
     old_tls=$(jq -r '.tls // false' <<<"${old:-"{}"}")
     if [[ "$HTTP_TLS" == "true" || "$old_tls" == "true" ]]; then
-      default_http_mode="2"
+      default_http_mode="tls"
     fi
-    prompt_choice http_tls_choice "HTTP 代理加密模式" "$default_http_mode"       "plain|普通 HTTP 代理 (明文传输)"       "tls|HTTPS 代理 (开启 TLS 证书加密)" || return 1
+    prompt_choice http_tls_choice "HTTP 代理加密模式" "$default_http_mode" \
+      "plain|普通 HTTP 代理 (明文传输)" \
+      "tls|HTTPS 代理 (开启 TLS 证书加密)" || return 1
     if [[ "$http_tls_choice" == "tls" ]]; then
       HTTP_TLS="true"
     else
@@ -4104,54 +4178,9 @@ collect_node_json() {
   else
     backup_outbounds='[]'
   fi
-  case "$PROTOCOL" in
-    vless-reality)
-      node_json=$(jq -cn --arg name "$NODE_NAME" --arg protocol "$PROTOCOL" --arg domain "$NODE_DOMAIN" --argjson port "$NODE_PORT" \
-        --arg uuid "$NODE_UUID" --arg private_key "$REALITY_PRIVATE_KEY" --arg public_key "$REALITY_PUBLIC_KEY" \
-        --arg short_id "$REALITY_SHORT_ID" --arg handshake_server "$REALITY_HANDSHAKE_SERVER" --argjson handshake_port "$REALITY_HANDSHAKE_PORT" \
-        --arg max_time_difference "$REALITY_MAX_TIME_DIFFERENCE" \
-        --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,uuid:$uuid,reality:{private_key:$private_key,public_key:$public_key,short_id:$short_id,handshake_server:$handshake_server,handshake_port:$handshake_port,max_time_difference:$max_time_difference},traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
-      ;;
-    shadowsocks)
-      node_json=$(jq -cn --arg name "$NODE_NAME" --arg protocol "$PROTOCOL" --arg domain "$NODE_DOMAIN" --argjson port "$NODE_PORT" \
-        --arg method "$SS_METHOD" --arg password "$NODE_PASSWORD" --argjson tfo "$SS_TFO" --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,method:$method,password:$password,tcp_fast_open:$tfo,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
-      ;;
-    shadowsocks-shadowtls)
-      node_json=$(jq -cn --arg name "$NODE_NAME" --arg protocol "$PROTOCOL" --arg domain "$NODE_DOMAIN" --argjson port "$NODE_PORT" \
-        --arg method "$SS_METHOD" --arg password "$NODE_PASSWORD" --argjson tfo "$SS_TFO" \
-        --arg st_password "$SHADOWTLS_PASSWORD" --arg st_server "$SHADOWTLS_SERVER" --argjson st_port "$SHADOWTLS_PORT" --argjson st_strict "$SHADOWTLS_STRICT_MODE" \
-        --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,method:$method,password:$password,tcp_fast_open:$tfo,shadowtls:{version:3,password:$st_password,server_name:$st_server,handshake_server:$st_server,handshake_port:$st_port,strict_mode:$st_strict},traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
-      ;;
-    socks5)
-      node_json=$(jq -cn --arg name "$NODE_NAME" --arg protocol "$PROTOCOL" --arg domain "$NODE_DOMAIN" --argjson port "$NODE_PORT" \
-        --arg username "$NODE_USERNAME" --arg password "$NODE_PASSWORD" \
-        --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,username:$username,password:$password,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
-      ;;
-    http)
-      node_json=$(jq -cn --arg name "$NODE_NAME" --arg protocol "$PROTOCOL" --arg domain "$NODE_DOMAIN" --argjson port "$NODE_PORT" \
-        --arg username "$NODE_USERNAME" --arg password "$NODE_PASSWORD" --argjson tls "$HTTP_TLS" \
-        --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,username:$username,password:$password,tls:$tls,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
-      ;;
-    anytls)
-      local old_pad
-      old_pad=$(jq -c '.padding_scheme // empty' <<<"${old:-"{}"}")
-      node_json=$(jq -cn --arg name "$NODE_NAME" --arg protocol "$PROTOCOL" --arg domain "$NODE_DOMAIN" --argjson port "$NODE_PORT" \
-        --arg password "$NODE_PASSWORD" --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        --argjson pad "${old_pad:-null}" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,password:$password,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds} + (if ($pad | type == "array" and length > 0) then {padding_scheme:$pad} else {} end)')
-      ;;
-    *)
-      node_json=$(jq -cn --arg name "$NODE_NAME" --arg protocol "$PROTOCOL" --arg domain "$NODE_DOMAIN" --argjson port "$NODE_PORT" \
-        --arg password "$NODE_PASSWORD" --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,password:$password,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
-      ;;
-  esac
-  node_json=$(jq -c --argjson dns "$node_dns" '.dns = $dns' <<<"$node_json")
+  local old_pad=""
+  [[ "$PROTOCOL" == "anytls" ]] && old_pad=$(jq -c '.padding_scheme // empty' <<<"${old:-"{}"}")
+  node_json=$(build_node_json "$PROTOCOL" "$NODE_NAME" "$NODE_DOMAIN" "$NODE_PORT" "$traffic" "$outbound" "$backup_outbounds" "$node_dns" "${old_pad:-null}")
   if [[ -n "$target" ]]; then
     printf -v "$target" "%s" "$node_json"
   else
@@ -4165,9 +4194,14 @@ state_has_nodes() {
 
 ensure_state_schema() {
   [[ -r "$STATE_FILE" ]] || return 0
+  local fingerprint=""
+  fingerprint=$(cksum "$STATE_FILE" 2>/dev/null || true)
+  if [[ -n "$fingerprint" && "${SBOX_SCHEMA_FINGERPRINT:-}" == "${STATE_FILE}:${fingerprint}" ]]; then
+    return 0
+  fi
   jq -e '.nodes | type == "array"' "$STATE_FILE" >/dev/null 2>&1 || return 0
   local tmp top_domain
-  tmp=$(mktemp)
+  tmp=$(mktemp) || return 1
   top_domain=$(json_get "$STATE_FILE" '.domain')
   if jq --arg top_domain "$top_domain" --argjson legacy_padding "$LEGACY_ANYTLS_PADDING_JSON" '
     .version = 3 |
@@ -4207,6 +4241,11 @@ ensure_state_schema() {
     return 1
   fi
   rm -f "$tmp"
+  fingerprint=$(cksum "$STATE_FILE" 2>/dev/null || true)
+  if [[ -n "$fingerprint" ]]; then
+    SBOX_SCHEMA_FINGERPRINT="${STATE_FILE}:${fingerprint}"
+  fi
+  return 0
 }
 
 current_nodes_json() {
@@ -4638,7 +4677,7 @@ generate_config_from_state() {
           tls: {enabled: true, server_name: $o.server_name}
         }
       else
-        {type: "direct", tag: ("out-" + (($i + 1)|tostring))}
+        {type: "direct", tag: ($prefix + "-" + (($i + 1)|tostring))}
       end;
     def dns_tag($n; $i):
       if ($n.dns.mode // "system") == "custom" then "dns-" + (($i + 1)|tostring) else "sbox-system" end;
@@ -4720,13 +4759,42 @@ generate_config_from_state() {
     }' "$state_file" >"$output"
 }
 
+show_service_logs() {
+  local lines=${1:-30}
+  if [[ "$INIT_SYSTEM" == "systemd" ]] && command -v journalctl >/dev/null 2>&1; then
+    journalctl -u "$SYSTEMD_SERVICE" --no-pager -n "$lines" || true
+  else
+    tail -n "$lines" /var/log/sing-box.log 2>/dev/null || true
+  fi
+}
+
 backup_config() {
   [[ -e "$CONFIG_FILE" ]] || return 0
   install -d -m 0700 "$BACKUP_DIR" || return 1
   local backup
   backup=$(mktemp "${BACKUP_DIR}/config.$(date +%Y%m%d-%H%M%S).XXXXXX") || return 1
   if ! cp -a "$CONFIG_FILE" "$backup"; then rm -f "$backup"; return 1; fi
+  # 仅保留最近 20 份配置备份，防止长期运行无限累积
+  local old_backup
+  while IFS= read -r old_backup; do
+    [[ -n "$old_backup" ]] && rm -f "$old_backup"
+  done < <(ls -1t "${BACKUP_DIR}"/config.* 2>/dev/null | tail -n +21 || true)
   printf "%s" "$backup"
+}
+
+rollback_applied_config() {
+  local backup=$1 preserve_state=$2 health_running=$3 reason=$4 fallback_msg=$5
+  if [[ -n "$backup" ]]; then
+    cp -a "$backup" "$CONFIG_FILE"
+    service_restart "$SYSTEMD_SERVICE" || true
+    if (( preserve_state )); then
+      if (( health_running )); then service_start "$OUTBOUND_HEALTH_SERVICE" || true; fi
+    else
+      sync_outbound_health_service || true
+    fi
+    die "$reason"
+  fi
+  die "$fallback_msg"
 }
 
 apply_config() {
@@ -4764,51 +4832,28 @@ apply_config() {
   rm -f "$OUTBOUND_HEALTH_STATE_FILE"
   if ! service_restart "$SYSTEMD_SERVICE"; then
     warn "sing-box 重启命令执行失败，正在查看日志……"
-    if [[ "$INIT_SYSTEM" == "systemd" ]] && command -v journalctl >/dev/null 2>&1; then
-      journalctl -u "$SYSTEMD_SERVICE" --no-pager -n 30 || true
-    else
-      tail -n 30 /var/log/sing-box.log 2>/dev/null || true
-    fi
-    if [[ -n "$backup" ]]; then
-      cp -a "$backup" "$CONFIG_FILE"
-      service_restart "$SYSTEMD_SERVICE" || true
-      if (( preserve_state )); then
-        if (( health_running )); then service_start "$OUTBOUND_HEALTH_SERVICE" || true; fi
-      else
-        sync_outbound_health_service || true
-      fi
-      die "新配置无法启动服务，已自动回滚备份。"
-    fi
-    die "sing-box 启动失败。"
+    show_service_logs 30
+    rollback_applied_config "$backup" "$preserve_state" "$health_running" \
+      "新配置无法启动服务，已自动回滚备份。" "sing-box 启动失败。"
   fi
   sleep 1
   if ! service_is_running; then
     warn "sing-box 启动后未能持续运行（已退出），日志摘要："
-    if [[ "$INIT_SYSTEM" == "systemd" ]] && command -v journalctl >/dev/null 2>&1; then
-      journalctl -u "$SYSTEMD_SERVICE" --no-pager -n 30 || true
-    else
-      tail -n 30 /var/log/sing-box.log 2>/dev/null || true
-    fi
-    if [[ -n "$backup" ]]; then
-      cp -a "$backup" "$CONFIG_FILE"
-      service_restart "$SYSTEMD_SERVICE" || true
-      if (( preserve_state )); then
-        if (( health_running )); then service_start "$OUTBOUND_HEALTH_SERVICE" || true; fi
-      else
-        sync_outbound_health_service || true
-      fi
-      die "新配置启动后异常退出，已自动回滚备份。请检查上方日志。"
-    fi
-    die "sing-box 服务启动后异常退出，请检查上方日志排查原因。"
+    show_service_logs 30
+    rollback_applied_config "$backup" "$preserve_state" "$health_running" \
+      "新配置启动后异常退出，已自动回滚备份。请检查上方日志。" \
+      "sing-box 服务启动后异常退出，请检查上方日志排查原因。"
   fi
   if (( ! preserve_state )); then sync_outbound_health_service; fi
   ok "sing-box 配置文件已生效并成功加载，服务正常运行中。"
 }
 
-save_nodes_json() {
-  local nodes=$1 state_tmp candidate
-  state_tmp=$(mktemp)
-  candidate=$(mktemp)
+save_nodes_json() (
+  local nodes=$1
+  state_tmp="" candidate=""
+  trap 'rm -f -- "${state_tmp:-}" "${candidate:-}"' EXIT
+  state_tmp=$(mktemp) || return 1
+  candidate=$(mktemp) || return 1
 
   local base_json='{"version":3,"nodes":[]}'
   if [[ -s "$STATE_FILE" ]] && jq -e 'type == "object"' "$STATE_FILE" >/dev/null 2>&1; then
@@ -4825,19 +4870,18 @@ save_nodes_json() {
   install -d -m 0700 "$STATE_DIR" "$BACKUP_DIR"
   install -m 0600 "$state_tmp" "$STATE_FILE"
   rm -f "$candidate" "$state_tmp"
+  state_tmp="" candidate=""
   sync_outbound_health_service
   install_deploy_hook
   sync_traffic_rules "$nodes"
   sync_traffic_cron
   local n_item n_port n_proto
-  while IFS= read -r n_item; do
-    [[ -n "$n_item" ]] || continue
-    n_port=$(jq -r '.port' <<<"$n_item")
-    n_proto=$(jq -r '.protocol // "anytls"' <<<"$n_item")
-    firewall_allow_port "$n_port" "$(case "$n_proto" in hysteria2) echo "udp";; shadowsocks) echo "both";; *) echo "both";; esac)"
-  done < <(jq -c '.[]?' <<<"$nodes")
+  while IFS=$'\t' read -r n_port n_proto; do
+    [[ -n "$n_port" ]] || continue
+    firewall_allow_port "$n_port" "$(protocol_firewall_proto "$n_proto")"
+  done < <(jq -r '.[]? | [(.port|tostring), (.protocol // "anytls")] | @tsv' <<<"$nodes")
   ensure_sbox_cli
-}
+)
 
 ensure_default_padding_conf_file() {
   if [[ ! -s "$PADDING_CONF_FILE" ]]; then
@@ -4982,34 +5026,42 @@ print_node_list() {
     return 0
   fi
 
-  local table_data="" index=1 node port in_b out_b total_b limit day percent limit_b status_tag b_mode
-  local name protocol domain day_str traffic_str limit_str upload_limit download_limit
-  while IFS= read -r node; do
-    [[ -n "$node" ]] || continue
-    port=$(jq -r '.port' <<<"$node")
-    day=$(jq -r '.traffic.reset_day // empty' <<<"$node")
+  local table_data="" index=1 port in_b out_b total_b limit day percent limit_b status_tag b_mode
+  local name raw_protocol protocol domain day_str traffic_str limit_str upload_limit download_limit
+  local nft_counters_json="{}" nft_batch_ok=0
+  if [[ "$mode" != "rate_limit" ]] && command -v nft >/dev/null 2>&1; then
+    local nft_raw
+    if nft_raw=$(nft -j list table inet "$NFT_TABLE" 2>/dev/null); then
+      if nft_counters_json=$(jq -c --arg tbl "$NFT_TABLE" '
+        reduce (.nftables[]? | .counter? | select(. != null and .family == "inet" and .table == $tbl and .name != null)) as $c ({}; .[$c.name] = ($c.bytes // 0))
+      ' <<<"$nft_raw" 2>/dev/null); then
+        nft_batch_ok=1
+      fi
+    fi
+  fi
+
+  while IFS=$'\x1f' read -r port day name raw_protocol domain upload_limit download_limit b_mode limit; do
+    [[ -n "$port" ]] || continue
     day_str="无"
     [[ -n "$day" && "$day" != "null" ]] && day_str="${day}日"
     status_tag=""
-    name=$(jq -r '.name' <<<"$node")
-    protocol=$(protocol_label "$(jq -r '.protocol' <<<"$node")")
-    domain=$(jq -r '.domain // "127.0.0.1"' <<<"$node")
+    protocol=$(protocol_label "$raw_protocol")
 
     if [[ "$mode" == "rate_limit" ]]; then
-      upload_limit=$(jq -r '.traffic.rate_limit.upload // "不限速"' <<<"$node")
-      download_limit=$(jq -r '.traffic.rate_limit.download // "不限速"' <<<"$node")
-      traffic_str="$upload_limit"
-      limit_str="$download_limit"
+      traffic_str="${upload_limit:-不限速}"
+      limit_str="${download_limit:-不限速}"
     else
-      in_b=$(traffic_counter_value "$port" in)
-      out_b=$(traffic_counter_value "$port" out)
-      b_mode=$(jq -r '.traffic.billing_mode // "single"' <<<"$node")
+      if (( nft_batch_ok )); then
+        IFS=$'\t' read -r in_b out_b < <(jq -r --arg p "$port" '[(.["node_" + $p + "_in"] // 0), (.["node_" + $p + "_out"] // 0)] | @tsv' <<<"$nft_counters_json")
+      else
+        in_b=$(traffic_counter_value "$port" in)
+        out_b=$(traffic_counter_value "$port" out)
+      fi
       if [[ "$b_mode" == "double" ]]; then
         total_b=$((in_b + out_b))
       else
         total_b=$out_b
       fi
-      limit=$(jq -r '.traffic.monthly_limit // "unlimited"' <<<"$node")
       percent="-"
       if [[ "$limit" != "unlimited" && "$limit" != "0" ]]; then
         limit_b=$(size_to_bytes "$limit")
@@ -5026,7 +5078,17 @@ print_node_list() {
 
     table_data+="${index}|@@|${name}|@@|${protocol}|@@|${domain}:${port}|@@|${traffic_str}|@@|${limit_str}|@@|${day_str}|@@|${status_tag}"$'\n'
     index=$((index + 1))
-  done < <(jq -c '.[]?' <<<"$nodes")
+  done < <(jq -r '.[]? | [
+    (.port | tostring),
+    (.traffic.reset_day // "" | tostring),
+    (.name // ""),
+    (.protocol // "anytls"),
+    (.domain // "127.0.0.1"),
+    (.traffic.rate_limit.upload // "不限速"),
+    (.traffic.rate_limit.download // "不限速"),
+    (.traffic.billing_mode // "single"),
+    (.traffic.monthly_limit // "unlimited")
+  ] | join("\u001f")' <<<"$nodes")
 
   echo
   if command -v python3 >/dev/null 2>&1; then
@@ -5216,19 +5278,27 @@ install_flow() {
     nodes=$(jq -cn --argjson node "$node" '[$node]')
   fi
   first_domain=$(jq -r '.[0].domain' <<<"$nodes")
-  state_tmp=$(mktemp)
-  jq -n --arg domain "$first_domain" --arg email "$EMAIL" --arg cert_mode "$CERT_MODE" --arg webroot "$WEBROOT" --argjson nodes "$nodes" \
-    '{version:3,domain:$domain,email:$email,cert_mode:$cert_mode,webroot:$webroot,nodes:$nodes}' >"$state_tmp"
-  candidate=$(mktemp)
-  generate_config_from_state "$candidate" "$state_tmp"
-  apply_config "$candidate"
-  install -d -m 0700 "$STATE_DIR" "$BACKUP_DIR"
-  install -m 0600 "$state_tmp" "$STATE_FILE"
-  rm -f "$candidate" "$state_tmp"
+  (
+    state_tmp="" candidate=""
+    trap 'rm -f -- "${state_tmp:-}" "${candidate:-}"' EXIT
+    state_tmp=$(mktemp) || exit 1
+    candidate=$(mktemp) || exit 1
+    jq -n --arg domain "$first_domain" --arg email "$EMAIL" --arg cert_mode "$CERT_MODE" --arg webroot "$WEBROOT" --argjson nodes "$nodes" \
+      '{version:3,domain:$domain,email:$email,cert_mode:$cert_mode,webroot:$webroot,nodes:$nodes}' >"$state_tmp"
+    generate_config_from_state "$candidate" "$state_tmp"
+    apply_config "$candidate"
+    install -d -m 0700 "$STATE_DIR" "$BACKUP_DIR"
+    install -m 0600 "$state_tmp" "$STATE_FILE"
+  )
   sync_outbound_health_service
   install_deploy_hook
   sync_traffic_rules "$nodes"
   sync_traffic_cron
+  local n_port n_proto
+  while IFS=$'\t' read -r n_port n_proto; do
+    [[ -n "$n_port" ]] || continue
+    firewall_allow_port "$n_port" "$(protocol_firewall_proto "$n_proto")"
+  done < <(jq -r '.[]? | [(.port|tostring), (.protocol // "anytls")] | @tsv' <<<"$nodes")
   if [[ "$INIT_SYSTEM" == "systemd" ]]; then
     systemctl enable --now certbot.timer >/dev/null 2>&1 || true
   else
@@ -5247,9 +5317,7 @@ install_flow() {
   pause_prompt
 }
 
-add_node_flow() {
-  local nodes node new_port
-  nodes=$(current_nodes_json)
+reset_node_form_globals() {
   PROTOCOL=""
   SKIP_PROTOCOL_PROMPT=0
   PORT=""
@@ -5260,11 +5328,31 @@ add_node_flow() {
   NODE_PASSWORD=""
   NODE_USERNAME=""
   HTTP_TLS="false"
+  SS_METHOD=""
   SS_TFO=""
+  SS_OUTBOUND_TFO=""
+  DNS_MODE=""
+  DNS_SERVER=""
+  DNS_STRATEGY=""
+  NODE_UUID=""
+  REALITY_PRIVATE_KEY=""
+  REALITY_PUBLIC_KEY=""
+  REALITY_SHORT_ID=""
+  REALITY_HANDSHAKE_SERVER="$DEFAULT_REALITY_HANDSHAKE_SERVER"
+  REALITY_HANDSHAKE_PORT="443"
+  REALITY_MAX_TIME_DIFFERENCE=""
+  TRAFFIC_LIMIT=""
+  TRAFFIC_RESET_DAY=""
   SHADOWTLS_PASSWORD=""
   SHADOWTLS_SERVER=""
   SHADOWTLS_PORT=""
   SHADOWTLS_STRICT_MODE=""
+}
+
+add_node_flow() {
+  local nodes node new_port
+  nodes=$(current_nodes_json)
+  reset_node_form_globals
   echo
   info "添加新节点……"
   if ! collect_node_json '{}' node; then
@@ -5307,7 +5395,6 @@ format_node_outbound_summary() {
   fi
   case "$o_type" in
     direct) summary="直连 (Direct)" ;;
-    warp) summary="本地 WARP 出口" ;;
     socks5|socks) summary="SOCKS5 代理 (${o_server}:${o_port})" ;;
     http)
       local is_tls
@@ -5474,9 +5561,9 @@ edit_node_protocol() {
   local http_tls="false"
   if [[ "$new_proto" == "http" ]]; then
     local http_tls_choice="plain"
-    local default_http_mode="1"
+    local default_http_mode="plain"
     if [[ "$(jq -r '.tls // false' <<<"$old")" == "true" ]]; then
-      default_http_mode="2"
+      default_http_mode="tls"
     fi
     prompt_choice http_tls_choice "HTTP 代理加密模式" "$default_http_mode" \
       "plain|普通 HTTP 代理 (明文传输)" \
@@ -5614,74 +5701,43 @@ edit_node_protocol() {
       ;;
   esac
 
-  local traffic outbound backup_outbounds new_node
+  local traffic outbound backup_outbounds node_dns old_pad="" new_node
   traffic=$(jq -c '.traffic' <<<"$old")
   outbound=$(jq -c '.outbound' <<<"$old")
   backup_outbounds=$(jq -c '.backup_outbounds // []' <<<"$old")
+  node_dns=$(jq -c '.dns // {mode:"system"}' <<<"$old")
 
-  case "$new_proto" in
-    vless-reality)
-      new_node=$(jq -cn --arg name "$name" --arg protocol "$new_proto" --arg domain "$new_domain" --argjson port "$new_port" \
-        --arg uuid "$new_uuid" --arg private_key "$new_priv" --arg public_key "$new_pub" \
-        --arg short_id "$new_sid" --arg handshake_server "$new_hs_server" --argjson handshake_port "$new_hs_port" \
-        --arg max_time_difference "$REALITY_MAX_TIME_DIFFERENCE" \
-        --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,uuid:$uuid,reality:{private_key:$private_key,public_key:$public_key,short_id:$short_id,handshake_server:$handshake_server,handshake_port:$handshake_port,max_time_difference:$max_time_difference},traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
-      ;;
-    shadowsocks)
-      new_node=$(jq -cn --arg name "$name" --arg protocol "$new_proto" --arg domain "$new_domain" --argjson port "$new_port" \
-        --arg method "$new_ss_method" --arg password "$new_pw" --argjson tfo "$SS_TFO" --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,method:$method,password:$password,tcp_fast_open:$tfo,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
-      ;;
-    shadowsocks-shadowtls)
-      new_node=$(jq -cn --arg name "$name" --arg protocol "$new_proto" --arg domain "$new_domain" --argjson port "$new_port" \
-        --arg method "$new_ss_method" --arg password "$new_pw" --argjson tfo "$SS_TFO" \
-        --arg st_password "$new_st_password" --arg st_server "$new_st_server" --argjson st_port "$new_st_port" --argjson st_strict "$new_st_strict" \
-        --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,method:$method,password:$password,tcp_fast_open:$tfo,shadowtls:{version:3,password:$st_password,server_name:$st_server,handshake_server:$st_server,handshake_port:$st_port,strict_mode:$st_strict},traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
-      ;;
-    socks5)
-      new_node=$(jq -cn --arg name "$name" --arg protocol "$new_proto" --arg domain "$new_domain" --argjson port "$new_port" \
-        --arg username "$new_user" --arg password "$new_pw" \
-        --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,username:$username,password:$password,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
-      ;;
-    http)
-      new_node=$(jq -cn --arg name "$name" --arg protocol "$new_proto" --arg domain "$new_domain" --argjson port "$new_port" \
-        --arg username "$new_user" --arg password "$new_pw" --argjson tls "$http_tls" \
-        --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,username:$username,password:$password,tls:$tls,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
-      ;;
-    anytls)
-      local old_pad
-      old_pad=$(jq -c '.padding_scheme // empty' <<<"$old")
-      new_node=$(jq -cn --arg name "$name" --arg protocol "$new_proto" --arg domain "$new_domain" --argjson port "$new_port" \
-        --arg password "$new_pw" --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        --argjson pad "${old_pad:-null}" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,password:$password,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds} + (if ($pad | type == "array" and length > 0) then {padding_scheme:$pad} else {} end)')
-      ;;
-    *)
-      new_node=$(jq -cn --arg name "$name" --arg protocol "$new_proto" --arg domain "$new_domain" --argjson port "$new_port" \
-        --arg password "$new_pw" --argjson traffic "$traffic" --argjson outbound "$outbound" --argjson backup_outbounds "$backup_outbounds" \
-        '{name:$name,protocol:$protocol,domain:$domain,port:$port,password:$password,traffic:$traffic,outbound:$outbound,backup_outbounds:$backup_outbounds}')
-      ;;
-  esac
+  NODE_PASSWORD="$new_pw"
+  NODE_USERNAME="$new_user"
+  SS_METHOD="$new_ss_method"
+  NODE_UUID="$new_uuid"
+  REALITY_PRIVATE_KEY="$new_priv"
+  REALITY_PUBLIC_KEY="$new_pub"
+  REALITY_SHORT_ID="$new_sid"
+  REALITY_HANDSHAKE_SERVER="$new_hs_server"
+  REALITY_HANDSHAKE_PORT="$new_hs_port"
+  SHADOWTLS_PASSWORD="$new_st_password"
+  SHADOWTLS_SERVER="$new_st_server"
+  SHADOWTLS_PORT="$new_st_port"
+  SHADOWTLS_STRICT_MODE="$new_st_strict"
+  [[ "$new_proto" == "anytls" ]] && old_pad=$(jq -c '.padding_scheme // empty' <<<"$old")
 
-  new_node=$(jq -c --argjson dns "$(jq -c '.dns // {mode:"system"}' <<<"$old")" '.dns = $dns' <<<"$new_node")
+  new_node=$(build_node_json "$new_proto" "$name" "$new_domain" "$new_port" "$traffic" "$outbound" "$backup_outbounds" "$node_dns" "${old_pad:-null}")
   if ! ensure_node_certificate "$new_node"; then
     warn "已取消证书配置，放弃协议修改。"
     return 0
   fi
 
-  if [[ "$old_port" != "$new_port" ]]; then
-    traffic_remove_port "$old_port"
-    firewall_remove_port "$old_port" "$(case "$old_proto" in hysteria2) echo "udp";; shadowsocks) echo "both";; *) echo "both";; esac)"
-  elif [[ "$old_proto" != "$new_proto" ]]; then
-    firewall_remove_port "$old_port" "$(case "$old_proto" in hysteria2) echo "udp";; shadowsocks) echo "both";; *) echo "both";; esac)"
-  fi
-
   nodes=$(current_nodes_json)
   save_nodes_json "$(jq -c --argjson index "$index" --argjson node "$new_node" '.[$index] = $node' <<<"$nodes")"
+
+  if [[ "$old_port" != "$new_port" ]]; then
+    traffic_remove_port "$old_port"
+    firewall_remove_port "$old_port" "$(protocol_firewall_proto "$old_proto")"
+  elif [[ "$(protocol_firewall_proto "$old_proto")" != "$(protocol_firewall_proto "$new_proto")" ]]; then
+    firewall_remove_port "$old_port" "$(protocol_firewall_proto "$old_proto")"
+    firewall_allow_port "$new_port" "$(protocol_firewall_proto "$new_proto")"
+  fi
   ok "节点 [${name}] 入站协议已成功修改为 [$(protocol_label "$new_proto")]！"
 }
 
@@ -5714,10 +5770,9 @@ edit_node_port() {
   if ! assert_port_available "$new_port"; then
     return 0
   fi
-  traffic_remove_port "$old_port"
-  firewall_remove_port "$old_port" "$(case "$old_proto" in hysteria2) echo "udp";; shadowsocks) echo "both";; *) echo "both";; esac)"
-  nodes=$(current_nodes_json)
   save_nodes_json "$(jq -c --argjson index "$index" --argjson port "$new_port" '.[$index].port = $port' <<<"$nodes")"
+  traffic_remove_port "$old_port"
+  firewall_remove_port "$old_port" "$(protocol_firewall_proto "$old_proto")"
   ok "节点 [${name}] 监听端口已成功修改为: ${new_port}！"
 }
 
@@ -5840,7 +5895,7 @@ edit_node_credentials() {
           ;;
         2)
           local kp priv pub sid
-          kp=$(generate_reality_keypair)
+          kp=$(generate_reality_keypair) || return 0
           priv=$(echo "$kp" | awk '{print $1}')
           pub=$(echo "$kp" | awk '{print $2}')
           sid=$(openssl rand -hex 8)
@@ -6145,25 +6200,15 @@ edit_node_padding_scheme() {
 
 edit_node_wizard() {
   local index=$1
-  local nodes old old_port new_port node
+  local nodes old old_port old_proto new_port new_proto node
   nodes=$(current_nodes_json)
   old=$(jq -c ".[$index]" <<<"$nodes")
   old_port=$(jq -r '.port' <<<"$old")
-  PROTOCOL=$(jq -r '.protocol // "anytls"' <<<"$old")
-  SKIP_PROTOCOL_PROMPT=0
-  PORT=""
-  NODE_DOMAIN=""
-  NODE_PORT=""
-  NODE_PASSWORD=""
+  old_proto=$(jq -r '.protocol // "anytls"' <<<"$old")
+  reset_node_form_globals
+  PROTOCOL="$old_proto"
   NODE_USERNAME=$(jq -r '.username // empty' <<<"$old")
   HTTP_TLS=$(jq -r '.tls // false' <<<"$old")
-  OUTBOUND=""
-  SS_METHOD=""
-  SS_TFO=""
-  SHADOWTLS_PASSWORD=""
-  SHADOWTLS_SERVER=""
-  SHADOWTLS_PORT=""
-  SHADOWTLS_STRICT_MODE=""
 
   echo
   info "完整重新配置节点：$(jq -r '.name' <<<"$old")……"
@@ -6172,6 +6217,7 @@ edit_node_wizard() {
     return 0
   fi
   new_port=$(jq -r '.port' <<<"$node")
+  new_proto=$(jq -r '.protocol // "anytls"' <<<"$node")
   nodes=$(current_nodes_json)
   if jq -e --argjson port "$new_port" --argjson index "$index" 'any(to_entries[]; .key != $index and .value.port == $port)' <<<"$nodes" >/dev/null 2>&1; then
     warn "端口 ${new_port} 已被其他节点占用。"
@@ -6181,10 +6227,6 @@ edit_node_wizard() {
     if ! assert_port_available "$new_port"; then
       return 0
     fi
-    local old_proto
-    old_proto=$(jq -r '.protocol // "anytls"' <<<"$old")
-    traffic_remove_port "$old_port"
-    firewall_remove_port "$old_port" "$(case "$old_proto" in hysteria2) echo "udp";; shadowsocks) echo "both";; *) echo "both";; esac)"
   fi
   if ! ensure_node_certificate "$node"; then
     warn "已放弃证书申请，取消重新配置。"
@@ -6192,6 +6234,13 @@ edit_node_wizard() {
   fi
   nodes=$(current_nodes_json)
   save_nodes_json "$(jq -c --argjson index "$index" --argjson node "$node" '.[$index] = $node' <<<"$nodes")"
+  if [[ "$old_port" != "$new_port" ]]; then
+    traffic_remove_port "$old_port"
+    firewall_remove_port "$old_port" "$(protocol_firewall_proto "$old_proto")"
+  elif [[ "$(protocol_firewall_proto "$old_proto")" != "$(protocol_firewall_proto "$new_proto")" ]]; then
+    firewall_remove_port "$old_port" "$(protocol_firewall_proto "$old_proto")"
+    firewall_allow_port "$new_port" "$(protocol_firewall_proto "$new_proto")"
+  fi
   ok "节点已成功完整重新配置！"
 }
 
@@ -6318,9 +6367,9 @@ delete_node_flow() {
   local del_proto del_domain
   del_proto=$(jq -r ".[$index].protocol // empty" <<<"$nodes")
   del_domain=$(jq -r ".[$index].domain // empty" <<<"$nodes")
-  traffic_remove_port "$port"
-  firewall_remove_port "$port" "$(case "$del_proto" in hysteria2) echo "udp";; shadowsocks) echo "both";; *) echo "both";; esac)"
   save_nodes_json "$(jq -c --argjson index "$index" 'del(.[$index])' <<<"$nodes")"
+  traffic_remove_port "$port"
+  firewall_remove_port "$port" "$(protocol_firewall_proto "$del_proto")"
   ok "节点 [${name}] 已成功删除。"
 
   if [[ -n "$del_domain" ]] && (( ! NON_INTERACTIVE )); then
@@ -6590,9 +6639,6 @@ manage_outbound_menu() {
     manage_single_node_outbounds "$index"
   done
 }
-
-outbound_flow() { manage_outbound_menu; }
-backup_outbound_flow() { manage_outbound_menu; }
 
 generate_client_outbound_json() {
   local node=$1
@@ -6943,7 +6989,7 @@ nodes_menu() {
 
 configure_traffic_flow() {
   local nodes=${1:-$(current_nodes_json)} index old traffic new_nodes name
-  print_node_list "$nodes" rate_limit
+  print_node_list "$nodes"
   index=$(select_node_index "$nodes" "请选择要设置流量的节点") || return 0
   old=$(jq -c ".[$index]" <<<"$nodes")
   name=$(jq -r '.name' <<<"$old")
@@ -6962,7 +7008,7 @@ configure_traffic_flow() {
 
 immediate_traffic_reset_flow() {
   local nodes=${1:-$(current_nodes_json)} index port name
-  print_node_list "$nodes" rate_limit
+  print_node_list "$nodes"
   index=$(select_node_index "$nodes" "请选择要立即重置流量的节点") || return 0
   port=$(jq -r ".[$index].port" <<<"$nodes")
   name=$(jq -r ".[$index].name" <<<"$nodes")
@@ -7596,7 +7642,7 @@ traffic_menu() {
   local choice nodes
   while true; do
     nodes=$(current_nodes_json)
-    print_node_list "$nodes" rate_limit
+    print_node_list "$nodes"
     echo
     printf "%s=== 流量管理与监控 ===%s\n" "$C_CYAN" "$C_RESET"
     printf "  1) 刷新流量状态\n"
@@ -7610,7 +7656,7 @@ traffic_menu() {
     read -r -p "请输入选择 [0-7，默认: 0]: " choice
     choice=${choice:-0}
     case "$choice" in
-      1) print_node_list "$nodes" rate_limit; pause_prompt ;;
+      1) print_node_list "$nodes"; pause_prompt ;;
       2)
         if (( $(node_count "$nodes") == 0 )); then
           warn "当前暂无任何节点配置，请先在节点管理中添加节点。"
@@ -7853,14 +7899,6 @@ cert_flow() {
 }
 
 
-require_managed_install() {
-  if ! service_is_installed; then
-    warn "尚未安装 sing-box 核心服务，请先在主菜单选择 [1. 安装服务]。"
-    return 1
-  fi
-  return 0
-}
-
 start_service() {
   if (( EUID == 0 )); then
     migrate_outbound_health_config 2>/dev/null || true
@@ -7882,11 +7920,7 @@ start_service() {
     ok "sing-box 服务已成功启动并正在运行。"
   else
     warn "sing-box 服务启动后未能保持运行，日志摘要："
-    if [[ "$INIT_SYSTEM" == "systemd" ]] && command -v journalctl >/dev/null 2>&1; then
-      journalctl -u "$SYSTEMD_SERVICE" --no-pager -n 25 || true
-    else
-      tail -n 25 /var/log/sing-box.log 2>/dev/null || true
-    fi
+    show_service_logs 25
     warn "sing-box 启动失败，请根据上方日志排查。"
   fi
 }
@@ -7923,11 +7957,7 @@ restart_service() {
     ok "sing-box 服务已成功重启并正在运行。"
   else
     warn "sing-box 服务重启后未能保持运行，日志摘要："
-    if [[ "$INIT_SYSTEM" == "systemd" ]] && command -v journalctl >/dev/null 2>&1; then
-      journalctl -u "$SYSTEMD_SERVICE" --no-pager -n 25 || true
-    else
-      tail -n 25 /var/log/sing-box.log 2>/dev/null || true
-    fi
+    show_service_logs 25
     warn "sing-box 重启失败，请根据上方日志排查。"
   fi
 }
@@ -8078,16 +8108,17 @@ set_log_level() {
   if [[ -s "$STATE_FILE" ]] && jq -e 'type == "object"' "$STATE_FILE" >/dev/null 2>&1; then
     base_json=$(cat "$STATE_FILE")
   fi
-  local state_tmp candidate
-  state_tmp=$(mktemp)
-  candidate=$(mktemp)
-
-  jq --arg lvl "$new_level" '.log_level = $lvl' <<<"$base_json" >"$state_tmp"
-  generate_config_from_state "$candidate" "$state_tmp"
-  apply_config "$candidate"
-  install -d -m 0700 "$STATE_DIR" "$BACKUP_DIR"
-  install -m 0600 "$state_tmp" "$STATE_FILE"
-  rm -f "$candidate" "$state_tmp"
+  (
+    state_tmp="" candidate=""
+    trap 'rm -f -- "${state_tmp:-}" "${candidate:-}"' EXIT
+    state_tmp=$(mktemp) || exit 1
+    candidate=$(mktemp) || exit 1
+    jq --arg lvl "$new_level" '.log_level = $lvl' <<<"$base_json" >"$state_tmp"
+    generate_config_from_state "$candidate" "$state_tmp"
+    apply_config "$candidate"
+    install -d -m 0700 "$STATE_DIR" "$BACKUP_DIR"
+    install -m 0600 "$state_tmp" "$STATE_FILE"
+  )
   ok "日志级别已成功切换为 [${new_level}] 并重新加载生效。"
 }
 
@@ -8140,11 +8171,7 @@ clean_system_logs() {
 logs_flow() {
   echo
   printf "%s=== sing-box 最近运行日志 ===%s\n" "$C_CYAN" "$C_RESET"
-  if [[ "$INIT_SYSTEM" == "systemd" ]] && command -v journalctl >/dev/null 2>&1; then
-    journalctl -u "$SYSTEMD_SERVICE" --no-pager -n 50 || true
-  else
-    tail -n 50 /var/log/sing-box.log 2>/dev/null || warn "暂无日志文件 (/var/log/sing-box.log)。"
-  fi
+  show_service_logs 50
   echo
   read -r -p "是否持续追踪日志？[y/N]: " choice
   if [[ "$choice" =~ ^[yY]$ ]]; then
@@ -8175,11 +8202,7 @@ logs_menu() {
       1)
         echo
         printf "%s=== sing-box 最近 50 行运行日志 ===%s\n" "$C_CYAN" "$C_RESET"
-        if [[ "$INIT_SYSTEM" == "systemd" ]] && command -v journalctl >/dev/null 2>&1; then
-          journalctl -u "$SYSTEMD_SERVICE" --no-pager -n 50 || true
-        else
-          tail -n 50 /var/log/sing-box.log 2>/dev/null || warn "暂无日志文件 (/var/log/sing-box.log)。"
-        fi
+        show_service_logs 50
         echo
         pause_prompt
         ;;
@@ -8248,15 +8271,19 @@ uninstall_flow() {
     delete_single_certificate "$domain"
   done <<<"$domains"
   if [[ -r "$STATE_FILE" ]]; then
-    while IFS= read -r port; do
-      [[ -n "$port" ]] && rate_limit_delete_port_rules "$port"
-    done < <(jq -r '.nodes[]?.port // empty' "$STATE_FILE" 2>/dev/null || true)
+    local n_proto
+    while IFS=$'\t' read -r port n_proto; do
+      [[ -n "$port" ]] || continue
+      rate_limit_delete_port_rules "$port"
+      firewall_remove_port "$port" "$(protocol_firewall_proto "$n_proto")"
+    done < <(jq -r '.nodes[]? | [(.port|tostring), (.protocol // "anytls")] | @tsv' "$STATE_FILE" 2>/dev/null || true)
   fi
   nft delete table inet "$NFT_TABLE" >/dev/null 2>&1 || true
   traffic_cron_tmp=$(mktemp)
   (crontab -l 2>/dev/null || true) | awk -v tag="${CRON_TAG}" 'index($0, tag) == 0' >"$traffic_cron_tmp" || true
   crontab "$traffic_cron_tmp" >/dev/null 2>&1 || true
   rm -f "$traffic_cron_tmp"
+  remove_managed_repository
   rm -rf "$CONFIG_DIR" "$STATE_DIR" /var/lib/sing-box /run/sing-box "$OUTBOUND_HEALTH_RUNTIME_DIR"
   rm -f "$SCRIPT_INSTALL_PATH" "$SCRIPT_SYMLINK_PATH" >/dev/null 2>&1 || true
   disable_certbot_timer_if_unused
@@ -8323,7 +8350,7 @@ update_self_script() {
   info "正在检查 sbox 脚本更新..."
   local tmp_file ts
   ts=$(date +%s)
-  tmp_file=$(mktemp "/tmp/sbox_update_XXXXXX.sh" 2>/dev/null || echo "/tmp/sbox_update_$$.sh")
+  tmp_file=$(mktemp "/tmp/sbox_update_XXXXXX.sh") || { warn "无法创建更新临时文件。"; return 1; }
 
   local raw_urls=(
     "https://raw.githubusercontent.com/elunez/sbox/main/sbox.sh?v=${ts}"
@@ -8334,7 +8361,7 @@ update_self_script() {
   )
   local downloaded=0
   for u in "${raw_urls[@]}"; do
-    if curl -fsSL -H "Cache-Control: no-cache, no-store, must-revalidate" -H "Pragma: no-cache" --connect-timeout 8 -m 25 "$u" -o "$tmp_file" 2>/dev/null && [[ -s "$tmp_file" ]]; then
+    if curl --proto '=https' --tlsv1.2 -fsSL -H "Cache-Control: no-cache, no-store, must-revalidate" -H "Pragma: no-cache" --connect-timeout 8 -m 25 "$u" -o "$tmp_file" 2>/dev/null && [[ -s "$tmp_file" ]]; then
       if bash -n "$tmp_file" 2>/dev/null; then
         downloaded=1
         break
@@ -8404,30 +8431,32 @@ update_self_script() {
 
   # 自动同步远端 AnyTLS 默认混淆策略配置文件 (anytls_padding.conf)
   local pad_tmp pad_downloaded=0
-  pad_tmp=$(mktemp "/tmp/sbox_pad_XXXXXX.conf" 2>/dev/null || echo "/tmp/sbox_pad_$$.conf")
-  local pad_urls=(
-    "https://raw.githubusercontent.com/elunez/sbox/main/conf/anytls_padding.conf?v=${ts}"
-    "https://raw.gitmirror.com/elunez/sbox/main/conf/anytls_padding.conf?v=${ts}"
-    "https://ghproxy.net/https://raw.githubusercontent.com/elunez/sbox/main/conf/anytls_padding.conf?v=${ts}"
-    "https://fastly.jsdelivr.net/gh/elunez/sbox@main/conf/anytls_padding.conf?v=${ts}"
-    "https://cdn.jsdelivr.net/gh/elunez/sbox@main/conf/anytls_padding.conf?v=${ts}"
-  )
-  for pu in "${pad_urls[@]}"; do
-    if curl -fsSL -H "Cache-Control: no-cache, no-store, must-revalidate" -H "Pragma: no-cache" --connect-timeout 6 -m 15 "$pu" -o "$pad_tmp" 2>/dev/null && [[ -s "$pad_tmp" ]]; then
-      local parsed_pad
-      if parsed_pad=$(parse_padding_scheme_file "$pad_tmp" 2>/dev/null) && jq -e 'type == "array" and length > 0' <<<"$parsed_pad" >/dev/null 2>&1; then
-        if ! cmp -s "$pad_tmp" "$PADDING_CONF_FILE" 2>/dev/null; then
-          install -d -m 0700 "$STATE_DIR"
-          if ! install -m 0644 "$pad_tmp" "$PADDING_CONF_FILE"; then rm -f "$pad_tmp"; return 1; fi
-          info "检测到远端 AnyTLS 混淆策略配置文件更新，已同步至本地。"
+  pad_tmp=$(mktemp "/tmp/sbox_pad_XXXXXX.conf") || { warn "无法创建混淆规则临时文件，继续使用本地规则。"; pad_tmp=""; }
+  if [[ -n "$pad_tmp" ]]; then
+    local pad_urls=(
+      "https://raw.githubusercontent.com/elunez/sbox/main/conf/anytls_padding.conf?v=${ts}"
+      "https://raw.gitmirror.com/elunez/sbox/main/conf/anytls_padding.conf?v=${ts}"
+      "https://ghproxy.net/https://raw.githubusercontent.com/elunez/sbox/main/conf/anytls_padding.conf?v=${ts}"
+      "https://fastly.jsdelivr.net/gh/elunez/sbox@main/conf/anytls_padding.conf?v=${ts}"
+      "https://cdn.jsdelivr.net/gh/elunez/sbox@main/conf/anytls_padding.conf?v=${ts}"
+    )
+    for pu in "${pad_urls[@]}"; do
+      if curl --proto '=https' --tlsv1.2 -fsSL -H "Cache-Control: no-cache, no-store, must-revalidate" -H "Pragma: no-cache" --connect-timeout 6 -m 15 "$pu" -o "$pad_tmp" 2>/dev/null && [[ -s "$pad_tmp" ]]; then
+        local parsed_pad
+        if parsed_pad=$(parse_padding_scheme_file "$pad_tmp" 2>/dev/null) && jq -e 'type == "array" and length > 0' <<<"$parsed_pad" >/dev/null 2>&1; then
+          if ! cmp -s "$pad_tmp" "$PADDING_CONF_FILE" 2>/dev/null; then
+            install -d -m 0700 "$STATE_DIR"
+            if ! install -m 0644 "$pad_tmp" "$PADDING_CONF_FILE"; then rm -f "$pad_tmp"; return 1; fi
+            info "检测到远端 AnyTLS 混淆策略配置文件更新，已同步至本地。"
+          fi
+          pad_downloaded=1
+          break
         fi
-        pad_downloaded=1
-        break
       fi
-    fi
+      rm -f "$pad_tmp"
+    done
     rm -f "$pad_tmp"
-  done
-  rm -f "$pad_tmp"
+  fi
   if (( ! pad_downloaded )); then warn "远端 AnyTLS 混淆规则下载或校验失败，继续使用本地规则。"; fi
 
   # 旧进程只下载和安装，由新脚本一次性同步配置与附属文件。
@@ -8622,10 +8651,7 @@ parse_options() {
       --outbound) [[ $# -ge 2 ]] || die "--outbound 缺少值"; OUTBOUND=$2; shift 2;;
       --traffic-limit) [[ $# -ge 2 ]] || die "--traffic-limit 缺少值"; TRAFFIC_LIMIT=$(normalize_quota "$2"); shift 2;;
       --reset-day) [[ $# -ge 2 ]] || die "--reset-day 缺少值"; TRAFFIC_RESET_DAY=$2; shift 2;;
-      --ss-server) [[ $# -ge 2 ]] || die "--ss-server 缺少值"; SS_SERVER=$2; shift 2;;
-      --ss-port) [[ $# -ge 2 ]] || die "--ss-port 缺少值"; SS_PORT=$2; shift 2;;
       --ss-method) [[ $# -ge 2 ]] || die "--ss-method 缺少值"; SS_METHOD=$2; shift 2;;
-      --ss-password) [[ $# -ge 2 ]] || die "--ss-password 缺少值"; SS_PASSWORD=$2; shift 2;;
       --dnspod-token) [[ $# -ge 2 ]] || die "--dnspod-token 缺少值";
         if [[ "$2" == *,* ]]; then
           DNSPOD_TOKEN_ID="${2%%,*}"
@@ -8658,10 +8684,10 @@ main() {
     menu) parse_options "$@"; menu ;;
     install) parse_options "$@"; install_flow ;;
     upgrade) parse_options "$@"; upgrade_sing_box ;;
-    nodes) parse_options "$@"; nodes_menu ;;
-    outbound|outbounds) parse_options "$@"; manage_outbound_menu ;;
-    list) print_node_list ;;
-    traffic) parse_options "$@"; traffic_menu ;;
+    nodes) parse_options "$@"; require_root; detect_os; nodes_menu ;;
+    outbound|outbounds) parse_options "$@"; require_root; detect_os; manage_outbound_menu ;;
+    list) detect_init_system; print_node_list ;;
+    traffic) parse_options "$@"; require_root; detect_os; traffic_menu ;;
     cert)
       local sub_cmd=""
       if [[ $# -gt 0 && ! "$1" =~ ^- ]]; then
@@ -8669,29 +8695,33 @@ main() {
         shift
       fi
       case "$sub_cmd" in
-        clean) parse_options "$@"; clean_unused_certs_flow ;;
-        renew) parse_options "$@"; cert_flow ;;
-        list) parse_options "$@"; list_certs_flow ;;
+        clean) parse_options "$@"; require_root; detect_init_system; clean_unused_certs_flow ;;
+        renew) parse_options "$@"; require_root; detect_init_system; cert_flow ;;
+        list) parse_options "$@"; detect_init_system; list_certs_flow ;;
         "")
           if (( $# > 0 )); then
             parse_options "$@"
+            require_root
+            detect_init_system
             cert_flow
           else
+            require_root
+            detect_init_system
             cert_menu
           fi
           ;;
         *) die "未知证书子命令：$sub_cmd (支持 clean / renew / list)" ;;
       esac
       ;;
-    clean-certs) parse_options "$@"; clean_unused_certs_flow ;;
+    clean-certs) parse_options "$@"; require_root; detect_init_system; clean_unused_certs_flow ;;
     show) parse_options "$@"; show_client ;;
-    status) parse_options "$@"; status_flow ;;
-    logs) parse_options "$@"; logs_flow ;;
-    start) parse_options "$@"; start_service ;;
-    stop) parse_options "$@"; stop_service ;;
-    restart) parse_options "$@"; restart_service ;;
-    enable) parse_options "$@"; enable_service ;;
-    disable) parse_options "$@"; disable_service ;;
+    status) parse_options "$@"; detect_init_system; status_flow ;;
+    logs) parse_options "$@"; detect_init_system; logs_flow ;;
+    start) parse_options "$@"; require_root; detect_init_system; start_service ;;
+    stop) parse_options "$@"; require_root; detect_init_system; stop_service ;;
+    restart) parse_options "$@"; require_root; detect_init_system; restart_service ;;
+    enable) parse_options "$@"; require_root; detect_init_system; enable_service ;;
+    disable) parse_options "$@"; require_root; detect_init_system; disable_service ;;
     update-script|update|self-update) parse_options "$@"; update_self_script "cli" ;;
     uninstall) parse_options "$@"; uninstall_flow ;;
     api)
