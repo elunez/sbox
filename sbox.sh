@@ -9,7 +9,7 @@ readonly SCRIPT_VERSION="0.0.54"
 readonly SCRIPT_INSTALL_PATH="/usr/local/bin/sbox"
 readonly SCRIPT_SYMLINK_PATH="/usr/bin/sbox"
 
-readonly DEFAULT_ANYTLS_PADDING_JSON='["stop=8","0=32-80","1=80-240","2=200-480,c,240-580,c,100-280","3=60-180,c,100-260","4=80-220","5=56-180","6=40-150","7=28-120"]'
+readonly DEFAULT_ANYTLS_PADDING_JSON='["stop=8","0=40-120","1=160-480","2=400-800,c,400-800,c,400-800,c,400-800","3=128-512","4=128-512","5=128-512","6=128-512","7=128-512"]'
 readonly LEGACY_ANYTLS_PADDING_JSON='["stop=8","0=32-76","1=84-252","2=204-508,c,276-668,c,116-332","3=68-204,c,124-324","4=88-268","5=60-204","6=44-172","7=28-140"]'
 
 readonly DEFAULT_REALITY_HANDSHAKE_SERVER="www.iq.com"
@@ -4906,14 +4906,14 @@ ensure_default_padding_conf_file() {
 #    - 你也可以直接用 nano 在本地修改它，脚本启动自愈时感知到变动也会自动重载生效。
 
 stop=8
-0=32-80
-1=80-240
-2=200-480,c,240-580,c,100-280
-3=60-180,c,100-260
-4=80-220
-5=56-180
-6=40-150
-7=28-120
+0=40-120
+1=160-480
+2=400-800,c,400-800,c,400-800,c,400-800
+3=128-512
+4=128-512
+5=128-512
+6=128-512
+7=128-512
 EOF
     fi
     chmod 0644 "$PADDING_CONF_FILE"
